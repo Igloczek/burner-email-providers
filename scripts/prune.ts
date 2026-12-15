@@ -6,42 +6,50 @@ const emailsPath = new URL("../emails.txt", import.meta.url).pathname;
 const resolver = new dns.Resolver({ timeout: 5000, tries: 3 });
 resolver.setServers(["1.1.1.1", "8.8.8.8"]);
 
-const TRANSIENT_ERRORS = new Set([
-  "ETIMEOUT",
-  "ESERVFAIL",
-  "ECONNREFUSED",
-  "EREFUSED",
-]);
+// Codes meaning "DNS answered, and there is no record of this type". Bun
+// reports a missing record type as ENOTFOUND (Node uses ENODATA), so ENOTFOUND
+// on one record type says nothing about the domain's other records. Any other
+// error (timeout, SERVFAIL, refused, rate limiting) is inconclusive, and an
+// inconclusive lookup must never get a domain removed from the list.
+const NO_RECORDS = new Set(["ENOTFOUND", "ENODATA"]);
+
+async function hasRecords(fn: () => Promise<unknown[]>): Promise<boolean> {
+  try {
+    return (await fn()).length > 0;
+  } catch (err: any) {
+    return !NO_RECORDS.has(err?.code);
+  }
+}
 
 /**
- * Check if a domain can receive email, per RFC 5321:
- * 1. Try MX records first
- * 2. If no MX, fall back to A/AAAA records (implicit MX)
- * 3. Only mark as dead if the domain has none of the above
+ * Check if a domain can receive email, per RFC 5321: it has MX records, or
+ * failing that A/AAAA records (implicit MX). A domain is only dead when DNS
+ * definitively answers "no records" for all three.
  */
 async function checkDomain(domain: string): Promise<boolean> {
-  // Step 1: Check MX records
-  try {
-    const mx = await resolver.resolveMx(domain);
-    if (mx && mx.length > 0) return true;
-  } catch (err: any) {
-    if (TRANSIENT_ERRORS.has(err?.code)) return true;
-    if (err?.code === "ENOTFOUND") return false;
-    // ENODATA = domain exists but no MX records, fall through to A/AAAA check
-  }
+  return (
+    (await hasRecords(() => resolver.resolveMx(domain))) ||
+    (await hasRecords(() => resolver.resolve4(domain))) ||
+    (await hasRecords(() => resolver.resolve6(domain)))
+  );
+}
 
-  // Step 2: RFC 5321 fallback — check A/AAAA records (implicit MX)
-  try {
-    const a = await resolver.resolve4(domain);
-    if (a && a.length > 0) return true;
-  } catch {}
-
-  try {
-    const aaaa = await resolver.resolve6(domain);
-    if (aaaa && aaaa.length > 0) return true;
-  } catch {}
-
-  return false;
+/** Run `fn` over `items` with at most `concurrency` calls in flight. */
+async function mapPool<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 async function main() {
@@ -55,6 +63,9 @@ async function main() {
   const upstreamRes = await fetch(
     "https://raw.githubusercontent.com/wesbos/burner-email-providers/master/emails.txt",
   );
+  if (!upstreamRes.ok) {
+    throw new Error(`Upstream fetch failed: HTTP ${upstreamRes.status}`);
+  }
   const upstreamText = await upstreamRes.text();
   const upstreamDomains = new Set(
     upstreamText
@@ -70,35 +81,29 @@ async function main() {
     .sort();
   console.log(`Loaded ${domains.length} unique domains to check.`);
 
-  const aliveDomains: string[] = [];
-  const concurrency = 50;
-  let dead = 0;
+  // First pass: moderate concurrency so public resolvers don't rate-limit us.
   let processed = 0;
-
-  // Pool-based concurrency — always keeps `concurrency` tasks in flight
-  const queue = domains.map((domain) => async () => {
-    const isAlive = await checkDomain(domain);
-    if (isAlive) {
-      aliveDomains.push(domain);
-    } else {
-      dead++;
-    }
+  let dead = 0;
+  const firstPass = await mapPool(domains, 10, async (domain) => {
+    const alive = await checkDomain(domain);
+    if (!alive) dead++;
     processed++;
     process.stdout.write(
-      `\r  Checking domains... ${processed}/${domains.length} (✅ ${aliveDomains.length} alive, ❌ ${dead} dead)`,
+      `\r  Checking domains... ${processed}/${domains.length} (❌ ${dead} dead)`,
     );
+    return alive;
   });
+  console.log("");
 
-  const executing = new Set<Promise<void>>();
-  for (const task of queue) {
-    const p = task().then(() => executing.delete(p));
-    executing.add(p);
-    if (executing.size >= concurrency) {
-      await Promise.race(executing);
-    }
+  // Second pass: re-check every "dead" domain one at a time, so a domain is
+  // only removed when two independent lookups agree it is gone.
+  const suspects = domains.filter((_, i) => !firstPass[i]);
+  console.log(`Re-checking ${suspects.length} dead domains...`);
+  const confirmedDead = new Set<string>();
+  for (const domain of suspects) {
+    if (!(await checkDomain(domain))) confirmedDead.add(domain);
   }
-  await Promise.all(executing);
-
+  const aliveDomains = domains.filter((d) => !confirmedDead.has(d));
   console.log("");
 
   // Final sort to be absolutely sure
@@ -109,8 +114,12 @@ async function main() {
   console.log(
     `Done! Kept ${aliveDomains.length} alive domains. Saved to emails.txt.`,
   );
-  console.log(`Removed ${domains.length - aliveDomains.length} dead domains.`);
+  console.log(`Removed ${confirmedDead.size} dead domains.`);
+  for (const domain of [...confirmedDead].sort()) console.log(`  - ${domain}`);
   console.log(`================================`);
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
