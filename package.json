@@ -3,6 +3,7 @@
   "description": "A list of burner email providers.",
   "license": "MIT",
   "private": true,
+  "packageManager": "bun@1.5.0",
   "type": "module",
   "files": [
     "emails.txt"
